@@ -1,3 +1,4 @@
+import hashlib
 from django.contrib.auth import get_user_model
 from rest_framework import authentication, exceptions
 
@@ -32,26 +33,46 @@ class FirebaseAuthentication(authentication.BaseAuthentication):
         if not uid:
             raise exceptions.AuthenticationFailed("Token missing uid.")
 
-        username = (email.split("@")[0] if email else f"user_{uid[:12]}")[:150]
-        user = User.objects.filter(firebase_uid=uid).first()
+        # A Firebase UID is the identity binding. Never grant a privileged role
+        # through phone, email equality, or an unverified token email.
+        username = "fb_" + hashlib.sha256(uid.encode("utf-8")).hexdigest()[:32]
+        matches = list(User.objects.filter(firebase_uid=uid)[:2])
+        if len(matches) > 1:
+            raise exceptions.AuthenticationFailed("Identity requires administrator review.")
+        user = matches[0] if matches else None
         if user is None and email:
-            # Link existing Django account (admin/superadmin created in admin panel)
-            # to Firebase UID instead of creating a duplicate homeowner account.
-            user = User.objects.filter(email__iexact=email).first()
-            if user is not None:
-                user.firebase_uid = uid
-                user.save(update_fields=["firebase_uid"])
+            candidates = list(User.objects.filter(email__iexact=email)[:2])
+            if candidates:
+                candidate = candidates[0]
+                privileged = (candidate.is_staff or candidate.is_superuser
+                              or candidate.role in {"admin", "superadmin", "builder"})
+                if (len(candidates) != 1 or privileged or candidate.firebase_uid
+                        or not candidate.is_active or decoded.get("email_verified") is not True):
+                    raise exceptions.AuthenticationFailed("Account requires administrator review.")
+                # Ordinary verified, unlinked homeowner only. Staff UID bindings
+                # must be established by a trusted administrator independently.
+                eligible = User.objects.filter(pk=candidate.pk, role="homeowner", is_active=True,
+                                               is_staff=False, is_superuser=False)
+                updated = eligible.filter(firebase_uid__isnull=True).update(firebase_uid=uid)
+                if not updated:
+                    updated = eligible.filter(firebase_uid="").update(firebase_uid=uid)
+                if not updated:
+                    raise exceptions.AuthenticationFailed("Account requires administrator review.")
+                candidate.refresh_from_db()
+                user = candidate
 
         if user is None:
             user = User.objects.create(
                 firebase_uid=uid,
                 username=username,
-                email=email,
+                email=email if decoded.get("email_verified") is True else "",
                 first_name=decoded.get("name", "")[:150],
             )
+        if not user.is_active:
+            raise exceptions.AuthenticationFailed("Account is disabled.")
 
         changed = False
-        if email and user.email != email:
+        if email and decoded.get("email_verified") is True and user.email != email:
             user.email = email
             changed = True
         if not user.username:

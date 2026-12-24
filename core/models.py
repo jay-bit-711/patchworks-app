@@ -5,6 +5,7 @@ from django.utils import timezone
 from django.utils.translation import gettext_lazy as _
 import hashlib
 import os
+import uuid
 
 from .firebase import get_bucket
 
@@ -299,3 +300,29 @@ class Lead(models.Model):
 
     def __str__(self):
         return f"{self.name} — {self.service or self.get_lead_type_display()} ({self.phone})"
+
+
+class MarketplaceReceipt(models.Model):
+    """V14-specific lifecycle metadata; Lead remains the canonical customer record."""
+    lead = models.OneToOneField(Lead, on_delete=models.CASCADE, related_name="marketplace")
+    public_id = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
+    client_key_hash = models.CharField(max_length=64, unique=True, editable=False)
+    receipt_hash = models.CharField(max_length=64, editable=False)
+    consent_at = models.DateTimeField()
+    consent_version = models.CharField(max_length=60)
+    source = models.CharField(max_length=32, default="website")
+    referral = models.CharField(max_length=80, blank=True)
+    preferred = models.CharField(max_length=16, default="any")
+    timing = models.CharField(max_length=60, blank=True)
+    status = models.CharField(max_length=24, default="new", db_index=True)
+    visit = models.CharField(max_length=200, blank=True)
+    quote = models.CharField(max_length=1200, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+
+class MarketplaceEvent(models.Model):
+    receipt = models.ForeignKey(MarketplaceReceipt, on_delete=models.CASCADE, related_name="events")
+    actor = models.ForeignKey(User, null=True, blank=True, on_delete=models.SET_NULL)
+    action = models.CharField(max_length=40)
+    detail = models.CharField(max_length=160, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
